@@ -15,7 +15,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 
-RUN pip install --no-cache-dir --root-user-action=ignore . \
+RUN pip install --no-cache-dir --root-user-action=ignore ".[plot]" \
     && useradd --create-home --uid 10001 pipeline \
     && mkdir -p /data && chown -R pipeline:pipeline /data /app
 

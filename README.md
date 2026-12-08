@@ -175,6 +175,33 @@ This uses [`.env.test.example`](.env.test.example), a WebDAV mirror from May
 2023, and processes partition `0` (~1.4 GB compressed, ~4.7 GB extracted). It is
 ideal for an end-to-end validation but is **not current production data**.
 
+### Metrics and charts
+
+After the gold layer exists for at least one partition, generate the metrics and
+two PNG charts:
+
+```bash
+make plot
+```
+
+The command reads the gold Parquet files directly, so PostgreSQL does not need to
+be running. Results are copied to `./reports/`:
+
+| File | Content |
+|---|---|
+| `insights.json` | All metrics, with the definitions and the partitions used |
+| `insights.csv` | Counts and percentages in table form |
+| `international_partners.png` | Enterprises with and without a foreign partner |
+| `doc_alvo.png` | Enterprises with `doc_alvo = true` and `false` |
+
+An **enterprise** is counted once per 8-digit CNPJ root, so a company with a matriz
+and several filiais counts once. Percentages use all enterprises as the denominator.
+The JSON also reports the share of EPP companies (`cod_porte = '03'`) with
+`doc_alvo = true`, because `doc_alvo` can only be true for EPP companies.
+
+Charts need matplotlib, which is an optional dependency (`pip install '.[plot]'`);
+the Docker image installs it already.
+
 ---
 
 ## Commands
@@ -187,6 +214,7 @@ All commands are thin wrappers around the `cnpj-pipeline` CLI.
 | `make sample` | Synthetic end-to-end smoke test, no download |
 | `make test-real` | Full pipeline against the 2023-05 mirror |
 | `make verify` | Print row counts and a sample from the serving view |
+| `make plot` | Write metrics (JSON/CSV) and PNG charts to `./reports` |
 | `make psql` | Open `psql` in the database container |
 | `make down` | Stop containers, keep volumes |
 | `make clean` | Stop containers and delete all data volumes |

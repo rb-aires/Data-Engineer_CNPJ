@@ -12,6 +12,7 @@ from dataclasses import asdict, replace
 from .config import VALID_SOURCE_MODES, ConfigError, Settings
 from .download import SourceError
 from .gold import run_gold
+from .insights import InsightsError, run_insights
 from .load import DatabaseError, run_load, verify
 from .logging import setup_logging
 from .pipeline import run_bronze, run_pipeline
@@ -58,6 +59,14 @@ def _build_parser() -> argparse.ArgumentParser:
     commands.add_parser("sample", help="Write a synthetic local dataset for a smoke test")
     commands.add_parser("verify", help="Print serving-database statistics")
     commands.add_parser("config", help="Print the resolved configuration (secrets redacted)")
+    insights = commands.add_parser(
+        "insights", help="Write enterprise metrics and PNG charts from the gold data"
+    )
+    insights.add_argument(
+        "--output",
+        default=None,
+        help="Directory for the reports (default: DATA_DIR/reports)",
+    )
     return parser
 
 
@@ -133,13 +142,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print(run_load(settings))
             return 0
 
+        if args.command == "insights":
+            _print(run_insights(settings, output_dir=args.output))
+            return 0
+
         if args.command == "run":
             _print(run_pipeline(settings))
             return 0
 
         parser.error(f"Unknown command: {args.command}")
         return 2
-    except (ConfigError, SourceError, QualityError, DatabaseError, FileNotFoundError) as exc:
+    except (
+        ConfigError,
+        SourceError,
+        QualityError,
+        DatabaseError,
+        InsightsError,
+        FileNotFoundError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

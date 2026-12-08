@@ -8,7 +8,7 @@ COMPOSE ?= docker compose
 
 .DEFAULT_GOAL := help
 
-.PHONY: help init build up up-detached down clean logs psql sample verify test-real \
+.PHONY: help init build up up-detached down clean logs psql sample verify plot test-real \
         install lint format test test-integration
 
 help: ## Show this help
@@ -49,6 +49,14 @@ sample: ## Generate synthetic ZIPs and run the whole pipeline locally (no downlo
 
 verify: ## Print serving-database statistics
 	$(COMPOSE) run --rm pipeline verify
+
+plot: ## Write enterprise metrics and PNG charts from the gold data into ./reports
+	$(COMPOSE) run --rm --no-deps pipeline insights
+	mkdir -p reports
+	$(COMPOSE) run --rm --no-deps --user "$$(id -u):$$(id -g)" \
+		-v "$(CURDIR)/reports:/out" --entrypoint sh pipeline \
+		-c 'cp -r /data/reports/. /out/'
+	@echo "Charts and metrics written to ./reports"
 
 test-real: ## Run the pipeline against the public 2023-05 mirror
 	@test -f .env.test || cp .env.test.example .env.test
