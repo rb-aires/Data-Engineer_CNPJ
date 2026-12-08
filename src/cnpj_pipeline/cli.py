@@ -1,0 +1,148 @@
+"""Command-line interface for the CNPJ medallion pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from collections.abc import Sequence
+from dataclasses import asdict, replace
+
+from .config import VALID_SOURCE_MODES, ConfigError, Settings
+from .download import SourceError
+from .gold import run_gold
+from .load import DatabaseError, run_load, verify
+from .logging import setup_logging
+from .pipeline import run_bronze, run_pipeline
+from .sample import generate_sample
+from .silver import QualityError, run_silver
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="cnpj-pipeline",
+        description="Brazilian CNPJ open data: bronze/silver/gold pipeline.",
+    )
+    parser.add_argument("--env-file", default=".env", help="dotenv file to load (default: .env)")
+    parser.add_argument(
+        "--partitions",
+        default=None,
+        help="Override PARTITIONS: e.g. 0, 0,1,2 or all",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Process all ten partitions (equivalent to --partitions all)",
+    )
+    parser.add_argument(
+        "--source-mode",
+        choices=sorted(VALID_SOURCE_MODES),
+        default=None,
+        help="Override SOURCE_MODE",
+    )
+    parser.add_argument(
+        "--log-format",
+        choices=("json", "text"),
+        default=None,
+        help="Override LOG_FORMAT",
+    )
+    parser.add_argument("--run-id", default=None, help="Override the generated run id")
+
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("run", help="Run bronze, silver, gold and the database load")
+    commands.add_parser("bronze", help="Download and extract raw files only")
+    commands.add_parser("silver", help="Build typed/validated Parquet datasets")
+    commands.add_parser("gold", help="Build the establishment-grain gold dataset")
+    commands.add_parser("load", help="Load gold into PostgreSQL idempotently")
+    commands.add_parser("sample", help="Write a synthetic local dataset for a smoke test")
+    commands.add_parser("verify", help="Print serving-database statistics")
+    commands.add_parser("config", help="Print the resolved configuration (secrets redacted)")
+    return parser
+
+
+def _redact_dsn(dsn: str) -> str:
+    return re.sub(r"://([^:/@]+):[^@]*@", r"://\1:***@", dsn)
+
+
+def _settings_from_args(args: argparse.Namespace) -> Settings:
+    settings = Settings.from_env(
+        env_file=args.env_file,
+        source_mode=args.source_mode,
+        partitions="all" if args.all else args.partitions,
+        run_id=args.run_id,
+    )
+    if args.log_format:
+        settings = replace(settings, log_format=args.log_format)
+    return settings
+
+
+def _print(payload: object) -> None:
+    print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        settings = _settings_from_args(args)
+        settings.ensure_directories()
+        setup_logging(
+            log_format=settings.log_format,
+            log_dir=settings.run_logs_dir,
+            run_id=settings.run_id,
+        )
+
+        if args.command == "config":
+            data = asdict(settings)
+            data.pop("mirror_password", None)
+            data["pg_dsn"] = _redact_dsn(settings.pg_dsn)
+            _print(data)
+            return 0
+
+        if args.command == "sample":
+            _print(generate_sample(settings))
+            return 0
+
+        if args.command == "verify":
+            _print(verify(settings))
+            return 0
+
+        if args.command == "bronze":
+            _print({"manifests": run_bronze(settings)})
+            return 0
+
+        if args.command == "silver":
+            _print(
+                {
+                    "partitions": [
+                        run_silver(settings, partition) for partition in settings.partitions
+                    ]
+                }
+            )
+            return 0
+
+        if args.command == "gold":
+            _print(
+                {"partitions": [run_gold(settings, partition) for partition in settings.partitions]}
+            )
+            return 0
+
+        if args.command == "load":
+            _print(run_load(settings))
+            return 0
+
+        if args.command == "run":
+            _print(run_pipeline(settings))
+            return 0
+
+        parser.error(f"Unknown command: {args.command}")
+        return 2
+    except (ConfigError, SourceError, QualityError, DatabaseError, FileNotFoundError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

@@ -1,0 +1,57 @@
+name: cnpj-pipeline
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cnpj}
+      POSTGRES_USER: ${POSTGRES_USER:-cnpj}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cnpj}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  pipeline:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    environment:
+      DATA_DIR: /data
+      SOURCE_MODE: ${SOURCE_MODE:-remote}
+      CNPJ_BASE_URL: ${CNPJ_BASE_URL:-https://dadosabertos.rfb.gov.br/CNPJ}
+      CNPJ_MIRROR_URLS: ${CNPJ_MIRROR_URLS:-}
+      CNPJ_MIRROR_USER: ${CNPJ_MIRROR_USER:-}
+      CNPJ_MIRROR_PASSWORD: ${CNPJ_MIRROR_PASSWORD:-}
+      SOURCE_DIR: /data/incoming
+      PARTITIONS: ${PARTITIONS:-0}
+      FORCE_DOWNLOAD: ${FORCE_DOWNLOAD:-false}
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-120}
+      DUCKDB_MEMORY_LIMIT: ${DUCKDB_MEMORY_LIMIT:-2GB}
+      DUCKDB_THREADS: ${DUCKDB_THREADS:-4}
+      DUCKDB_TEMP_DIR: /data/_duckdb_tmp
+      REJECT_RATIO_LIMIT: ${REJECT_RATIO_LIMIT:-0.01}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      DATABASE_URL: ${DATABASE_URL:-}
+      PGHOST: db
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-cnpj}
+      PGUSER: ${POSTGRES_USER:-cnpj}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-cnpj}
+    volumes:
+      - pipeline_data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  postgres_data:
+  pipeline_data:

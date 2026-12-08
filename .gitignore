@@ -1,0 +1,24 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Local configuration (never commit credentials)
+.env
+.env.*
+!.env.example
+!.env.test.example
+
+# Data artifacts (bronze / silver / gold / temporary DuckDB files)
+data/
+!data/.gitkeep
+
+# IDE
+.idea/
+*.swp
