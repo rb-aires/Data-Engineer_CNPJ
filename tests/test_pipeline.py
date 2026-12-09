@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import duckdb
@@ -225,3 +226,38 @@ def test_cnpj_columns_are_strings(settings: Settings) -> None:
             [str(settings.silver_parquet_path("socios", 0))],
         ).fetchone()
         assert parquet_type == ("VARCHAR",)
+
+
+def _write_silver_stub(path: Path, select_sql: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect() as connection:
+        connection.execute(f"COPY ({select_sql}) TO '{path}' (FORMAT PARQUET)")
+
+
+def test_complete_build_reports_orphans_without_failing(settings: Settings) -> None:
+    """A complete build reports orphan partner rows and still produces gold."""
+
+    settings.ensure_directories()
+    complete_settings = replace(settings, partitions=tuple(range(10)))
+    for partition in range(10):
+        empresas = (
+            "SELECT * FROM (VALUES ('0000000" + str(partition) + "', '03')) AS t(cnpj, cod_porte)"
+            if partition < 9
+            else "SELECT * FROM (VALUES ('00000100', '01')) AS t(cnpj, cod_porte)"
+        )
+        socios = (
+            "SELECT * FROM (VALUES ('0000000" + str(partition) + "', 2)) AS t(cnpj, tipo_socio)"
+            if partition < 9
+            else "SELECT * FROM (VALUES ('99999999', 2)) AS t(cnpj, tipo_socio)"
+        )
+        _write_silver_stub(complete_settings.silver_parquet_path("empresas", partition), empresas)
+        _write_silver_stub(complete_settings.silver_parquet_path("socios", partition), socios)
+
+    summary = run_gold(complete_settings)
+
+    assert summary["complete"] is True
+    assert summary["companies"] == 10
+    assert summary["orphan_socios"] == 1
+    assert summary["orphan_ratio_above_limit"] is True
+    assert summary["orphan_ratio"] == pytest.approx(0.1)
+    assert complete_settings.gold_parquet_path.is_file()

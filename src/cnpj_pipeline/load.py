@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from importlib import resources
 from typing import Any
@@ -42,6 +43,25 @@ SELECT cnpj_basico, cod_porte, qtde_socios, flag_socio_estrangeiro, doc_alvo
 FROM stage_gold
 """
 
+_LAST_COMPLETE_SQL = """
+SELECT complete FROM ops.load_runs
+WHERE status = 'success'
+ORDER BY finished_at DESC NULLS LAST
+LIMIT 1
+"""
+
+
+def replacement_allowed(
+    previous_complete: bool | None, complete: bool, allow_partial: bool
+) -> bool:
+    """Decide whether a load may replace the serving table.
+
+    A partial dataset must never replace a complete one unless the operator asks
+    for it explicitly. A missing or unknown previous state allows the load.
+    """
+
+    return complete or allow_partial or previous_complete is not True
+
 
 def schema_sql() -> str:
     """Return the bundled schema DDL."""
@@ -81,22 +101,55 @@ def ensure_schema(connection: psycopg.Connection[Any]) -> None:
     _execute_script(connection, schema_sql())
 
 
-def _start_run(settings: Settings) -> None:
+def gold_is_complete(settings: Settings) -> bool:
+    """Read the completeness flag written by the gold stage."""
+
+    path = settings.gold_summary_path
+    if not path.is_file():
+        raise FileNotFoundError(f"Gold summary not found: {path}; run the gold stage first")
+    return bool(json.loads(path.read_text(encoding="utf-8"))["complete"])
+
+
+def check_replacement(settings: Settings, complete: bool, allow_partial: bool) -> None:
+    """Fail fast, before heavy work, when a partial load would replace a complete table."""
+
+    wait_for_database(settings.pg_dsn)
+    with psycopg.connect(settings.pg_dsn, autocommit=True) as connection:
+        ensure_schema(connection)
+        previous = _previous_complete(connection)
+    if not replacement_allowed(previous, complete, allow_partial):
+        raise DatabaseError(_refusal_message())
+
+
+def _refusal_message() -> str:
+    return (
+        "refusing to replace the complete serving table with a partial dataset; "
+        "run all partitions (--all) or pass --allow-partial to override"
+    )
+
+
+def _previous_complete(connection: psycopg.Connection[Any]) -> bool | None:
+    row = connection.execute(_LAST_COMPLETE_SQL).fetchone()
+    return None if row is None else row[0]
+
+
+def _start_run(settings: Settings, complete: bool) -> None:
     partitions = ",".join(str(item) for item in settings.partitions)
     with psycopg.connect(settings.pg_dsn, autocommit=True) as connection:
         connection.execute(
             """
-            INSERT INTO ops.load_runs (run_id, pipeline_version, status, partitions)
-            VALUES (%s, %s, 'running', %s)
+            INSERT INTO ops.load_runs (run_id, pipeline_version, status, partitions, complete)
+            VALUES (%s, %s, 'running', %s, %s)
             ON CONFLICT (run_id) DO UPDATE SET
                 status = 'running',
                 partitions = EXCLUDED.partitions,
+                complete = EXCLUDED.complete,
                 rows_loaded = 0,
                 started_at = now(),
                 finished_at = NULL,
                 error = NULL
             """,
-            (settings.run_id, settings.version, partitions),
+            (settings.run_id, settings.version, partitions, complete),
         )
 
 
@@ -112,7 +165,7 @@ def _finish_run(settings: Settings, status: str, rows_loaded: int, error: str | 
         )
 
 
-def _replace_gold(settings: Settings) -> dict[str, int]:
+def _replace_gold(settings: Settings, complete: bool, allow_partial: bool) -> dict[str, int]:
     csv_path = settings.gold_csv_path
     if not csv_path.is_file():
         raise FileNotFoundError(f"Gold CSV not found: {csv_path}; run the gold stage first")
@@ -123,6 +176,9 @@ def _replace_gold(settings: Settings) -> dict[str, int]:
             "SELECT pg_advisory_xact_lock(hashtext(%s))",
             ("cnpj_pipeline_gold_load",),
         )
+        if not replacement_allowed(_previous_complete(connection), complete, allow_partial):
+            raise DatabaseError(_refusal_message())
+
         connection.execute(_STAGING_DDL)
         with (
             connection.cursor() as cursor,
@@ -139,16 +195,15 @@ def _replace_gold(settings: Settings) -> dict[str, int]:
     return {"rows_deleted": deleted, "rows_loaded": loaded}
 
 
-def run_load(settings: Settings) -> dict[str, Any]:
+def run_load(settings: Settings, allow_partial: bool = False) -> dict[str, Any]:
     """Replace the serving table with the current gold dataset, atomically."""
 
-    wait_for_database(settings.pg_dsn)
-    with psycopg.connect(settings.pg_dsn, autocommit=True) as connection:
-        ensure_schema(connection)
-    _start_run(settings)
+    complete = gold_is_complete(settings)
+    _start_run(settings, complete)
 
     try:
-        stats = _replace_gold(settings)
+        check_replacement(settings, complete, allow_partial)
+        stats = _replace_gold(settings, complete, allow_partial)
     except Exception as exc:
         try:
             _finish_run(settings, "failed", 0, str(exc)[:4000])
@@ -158,9 +213,9 @@ def run_load(settings: Settings) -> dict[str, Any]:
     _finish_run(settings, "success", stats["rows_loaded"], None)
     logger.info(
         "gold table loaded into PostgreSQL",
-        extra={"stage": "load", **stats},
+        extra={"stage": "load", "complete": complete, **stats},
     )
-    return {"run_id": settings.run_id, **stats}
+    return {"run_id": settings.run_id, "complete": complete, **stats}
 
 
 def verify(settings: Settings) -> dict[str, Any]:
@@ -193,7 +248,7 @@ def verify(settings: Settings) -> dict[str, Any]:
             ).fetchall()
             last_run = connection.execute(
                 """
-                SELECT run_id, status, rows_loaded, started_at, finished_at
+                SELECT run_id, status, rows_loaded, started_at, finished_at, complete, partitions
                 FROM ops.load_runs
                 ORDER BY started_at DESC
                 LIMIT 1
@@ -209,6 +264,7 @@ def verify(settings: Settings) -> dict[str, Any]:
         "doc_alvo_true": row[1],
         "flag_socio_estrangeiro_true": row[2],
         "last_update": row[3].isoformat() if row[3] else None,
+        "table_is_complete": last_run[5] if last_run else None,
         "sample": [
             {
                 "cnpj_basico": item[0],
@@ -224,6 +280,8 @@ def verify(settings: Settings) -> dict[str, Any]:
             "rows_loaded": last_run[2],
             "started_at": last_run[3].isoformat() if last_run[3] else None,
             "finished_at": last_run[4].isoformat() if last_run[4] else None,
+            "complete": last_run[5],
+            "partitions": last_run[6],
         }
         if last_run
         else None,

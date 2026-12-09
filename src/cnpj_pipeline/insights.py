@@ -56,7 +56,13 @@ def compute_metrics(settings: Settings) -> dict[str, Any]:
     run_info: dict[str, Any] = {}
     if settings.gold_summary_path.is_file():
         summary = json.loads(settings.gold_summary_path.read_text(encoding="utf-8"))
-        run_info = {"partitions": summary["partitions"], "complete": summary["complete"]}
+        run_info = {
+            "partitions": summary["partitions"],
+            "complete": summary["complete"],
+            "orphan_socios": summary["orphan_socios"],
+            "socios_rows": summary["socios_rows"],
+            "orphan_ratio": summary["orphan_ratio"],
+        }
 
     return {
         "generated_at": datetime.now(tz=UTC).isoformat(),

@@ -49,8 +49,11 @@ CREATE TABLE IF NOT EXISTS ops.load_runs (
     pipeline_version TEXT NOT NULL,
     status           TEXT NOT NULL CHECK (status IN ('running', 'success', 'failed')),
     partitions       TEXT NOT NULL,
+    complete         BOOLEAN,
     rows_loaded      BIGINT NOT NULL DEFAULT 0,
     started_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at      TIMESTAMPTZ,
     error            TEXT
 );
+
+ALTER TABLE ops.load_runs ADD COLUMN IF NOT EXISTS complete BOOLEAN;

@@ -116,7 +116,9 @@ for tests and demos but are not market totals. The `insights` charts are titled
 Gold fails when:
 
 - the share of company roots repeated across partitions exceeds `REJECT_RATIO_LIMIT`;
-- in a complete build, the share of orphan partner rows exceeds `REJECT_RATIO_LIMIT`.
+Orphan partner rows are **reported, not failed**. `gold/summary.json` records
+`orphan_socios`, `orphan_ratio` and `orphan_ratio_above_limit`, and the run log
+warns when the ratio exceeds `REJECT_RATIO_LIMIT`.
 
 ## 5. Serving (PostgreSQL)
 
@@ -146,8 +148,13 @@ The view has exactly these four columns and is the public contract.
 
 ### 5.3 Load semantics
 
-Each load replaces the table in one transaction. The number of rows deleted and
-inserted is recorded in `ops.load_runs`.
+Each load replaces the table in one transaction. `ops.load_runs` records the
+rows deleted and inserted, and the `complete` flag and partitions of the load.
+
+**Partial protection:** a load whose gold build is partial (`complete = false`)
+does not replace a table last loaded with `complete = true`. It is refused before
+any work. A refused `load` is recorded as `failed`; a `run` refused at its start writes no audit row. `--allow-partial` overrides
+the check. A missing or unknown previous state does not block the load.
 
 ### 5.4 Audit table
 

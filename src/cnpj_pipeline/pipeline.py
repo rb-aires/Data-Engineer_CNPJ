@@ -8,8 +8,8 @@ from typing import Any
 
 from .config import DATASETS, Settings
 from .download import ingest_bronze
-from .gold import run_gold
-from .load import run_load
+from .gold import ALL_PARTITIONS, run_gold
+from .load import check_replacement, run_load
 from .logging import get_logger
 from .silver import run_silver
 from .utils import write_json_atomic
@@ -27,12 +27,15 @@ def run_bronze(settings: Settings) -> list[dict[str, Any]]:
     return manifests
 
 
-def run_pipeline(settings: Settings) -> dict[str, Any]:
+def run_pipeline(settings: Settings, allow_partial: bool = False) -> dict[str, Any]:
     """Run the full medallion pipeline and return a run summary."""
 
     settings.ensure_directories()
     started = time.monotonic()
     started_at = datetime.now(tz=UTC)
+
+    complete = tuple(sorted(settings.partitions)) == ALL_PARTITIONS
+    check_replacement(settings, complete, allow_partial)
 
     partitions: list[dict[str, Any]] = []
     for partition in settings.partitions:
@@ -58,7 +61,7 @@ def run_pipeline(settings: Settings) -> dict[str, Any]:
         )
 
     gold_summary = run_gold(settings)
-    load_summary = run_load(settings)
+    load_summary = run_load(settings, allow_partial=allow_partial)
 
     summary = {
         "run_id": settings.run_id,

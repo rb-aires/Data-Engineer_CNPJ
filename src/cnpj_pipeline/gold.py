@@ -101,12 +101,6 @@ def run_gold(settings: Settings) -> dict[str, Any]:
                 f"partition ({duplicate_ratio:.4%}), above the "
                 f"{settings.reject_ratio_limit:.4%} limit"
             )
-        if complete and orphan_ratio > settings.reject_ratio_limit:
-            raise QualityError(
-                f"socios: {orphan_socios} of {socios_rows} partner rows have no matching "
-                f"empresa ({orphan_ratio:.4%}), above the {settings.reject_ratio_limit:.4%} limit"
-            )
-
         copy_parquet(
             connection,
             f"SELECT {_OUTPUT_COLUMNS} FROM gold_company",
@@ -129,6 +123,7 @@ def run_gold(settings: Settings) -> dict[str, Any]:
             "socios_rows": socios_rows,
             "orphan_socios": orphan_socios,
             "orphan_ratio": orphan_ratio,
+            "orphan_ratio_above_limit": orphan_ratio > settings.reject_ratio_limit,
             "doc_alvo_true": count(connection, "SELECT count(*) FROM gold_company WHERE doc_alvo"),
             "flag_socio_estrangeiro_true": count(
                 connection, "SELECT count(*) FROM gold_company WHERE flag_socio_estrangeiro"
@@ -146,6 +141,17 @@ def run_gold(settings: Settings) -> dict[str, Any]:
             logger.warning(
                 "gold built from a subset of partitions; results are partial",
                 extra={"stage": "gold", "partitions": list(settings.partitions)},
+            )
+        if orphan_ratio > settings.reject_ratio_limit:
+            logger.warning(
+                "partner rows without a matching empresa exceed the reporting threshold",
+                extra={
+                    "stage": "gold",
+                    "orphan_socios": orphan_socios,
+                    "socios_rows": socios_rows,
+                    "orphan_ratio": round(orphan_ratio, 6),
+                    "complete": complete,
+                },
             )
         logger.info(
             "gold dataset written",

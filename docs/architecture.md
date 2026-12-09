@@ -43,6 +43,9 @@ Consequences:
 - A root repeated across `Empresas` partitions would be double counted. Gold
   checks for this and fails above `REJECT_RATIO_LIMIT`.
 
+A serving table loaded from all ten partitions is protected: a later partial load
+is refused unless the operator passes `--allow-partial`.
+
 ## 4. Layers
 
 ```mermaid
@@ -120,7 +123,8 @@ LEFT JOIN socios_agg sa ON sa.cnpj = emp.cnpj;
 
 - Companies without partners are kept, with `qtde_socios = 0`.
 - Partner rows whose root is not in any `Empresas` partition are counted as
-  orphans. In a complete build, an orphan ratio above `REJECT_RATIO_LIMIT` fails.
+  orphans. They are reported, not treated as errors; the ratio is logged when it
+  exceeds `REJECT_RATIO_LIMIT`.
 - Outputs: `gold/empresa_socios.parquet`, `gold/empresa_socios.csv`,
   `gold/summary.json` (partitions, `complete`, counts, orphan ratio).
 

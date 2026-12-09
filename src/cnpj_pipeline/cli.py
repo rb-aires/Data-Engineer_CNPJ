@@ -59,6 +59,12 @@ def _add_common_options(parser: argparse.ArgumentParser, *, subcommand: bool) ->
         help="Override LOG_FORMAT",
     )
     parser.add_argument("--run-id", default=default(None), help="Override the generated run id")
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        default=default(False),
+        help="Allow a partial dataset to replace a complete serving table",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -157,7 +163,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "load":
-            _print(run_load(settings))
+            _print(run_load(settings, allow_partial=args.allow_partial))
             return 0
 
         if args.command == "insights":
@@ -165,7 +171,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "run":
-            _print(run_pipeline(settings))
+            _print(run_pipeline(settings, allow_partial=args.allow_partial))
             return 0
 
         parser.error(f"Unknown command: {args.command}")

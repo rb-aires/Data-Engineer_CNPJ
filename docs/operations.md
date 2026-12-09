@@ -50,6 +50,9 @@ docker compose run --rm pipeline --all run
 # Only some partitions (partial result, marked incomplete)
 docker compose run --rm pipeline --partitions 0,1,2 run
 
+# Deliberately replace a complete serving table with a partial result
+docker compose run --rm pipeline --partitions 0 --allow-partial run
+
 # Individual stages, for recovery
 docker compose run --rm pipeline --all bronze
 docker compose run --rm pipeline --all silver
@@ -171,7 +174,8 @@ for the serving layer, not the only copy of the data.
 | `File is not latin-1 encoded` | Raw file contains bytes DuckDB's Latin-1 reader rejects | Fixed by UTF-8 transcoding in silver; rerun silver |
 | `duplicated CNPJ roots` | One `Empresas` partition repeats a company root | Inspect the file; the run stops rather than guessing |
 | `appear in more than one partition` | A root is in two `Empresas` partitions | Check that all partitions come from the same snapshot |
-| Orphan ratio exceeded (complete build) | `Socios` and `Empresas` from different snapshots | Use files from the same release for every partition |
+| Warning: orphan ratio above limit | Partner rows whose company is in no `Empresas` partition (reported, not fatal) | Read `orphan_socios` in `gold/summary.json`; check the snapshot if it is unexpectedly high |
+| `refusing to replace the complete serving table` | A partial build would overwrite a complete table | Run all partitions, or add `--allow-partial` if the partial result is intended |
 | `No gold data` in `insights` | Gold stage never completed | Run the pipeline first |
 | `Serving schema not found` in `verify` | Load has not run | Run `load` or `run` |
 | Disk full during silver | Temporary UTF-8 copy needs free space | Free space or move the Docker data root |

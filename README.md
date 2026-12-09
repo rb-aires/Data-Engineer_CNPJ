@@ -232,7 +232,7 @@ The most important variables:
 | `HTTP_TIMEOUT` | `120` | Read timeout in seconds |
 | `DUCKDB_MEMORY_LIMIT` | `2GB` | DuckDB memory budget; spills to disk above it |
 | `DUCKDB_THREADS` | `4` | DuckDB worker threads |
-| `REJECT_RATIO_LIMIT` | `0.01` | Fail when rejected rows (or the orphan ratio in a complete build) exceed 1% |
+| `REJECT_RATIO_LIMIT` | `0.01` | Fail when rejected rows or duplicated company roots exceed 1% (orphans are reported, not failed) |
 | `LOG_FORMAT` | `json` | `json` or `text` |
 | `POSTGRES_DB` | `cnpj` | Database name |
 | `POSTGRES_USER` | `cnpj` | Database user |
@@ -283,8 +283,8 @@ The pipeline does not silently ingest bad rows:
 - A company root repeated inside one `Empresas` partition stops the run. A root
   repeated across partitions is also a failure, once the duplicate ratio exceeds the limit.
 - Partner rows whose company root is absent from every `Empresas` partition are
-  counted as orphans. In a complete build (all partitions), an orphan ratio above
-  `REJECT_RATIO_LIMIT` fails the run.
+  counted as orphans and reported in `gold/summary.json` and the run log. They do
+  not stop the run; a warning is logged when the ratio exceeds `REJECT_RATIO_LIMIT`.
 - Exact duplicate partner rows are removed before `qtde_socios` is computed.
 
 Every rule is documented in [docs/data-contracts.md](docs/data-contracts.md).
@@ -298,6 +298,10 @@ Every rule is documented in [docs/data-contracts.md](docs/data-contracts.md).
 - **Transactional load:** the gold table is replaced in a single PostgreSQL
   transaction guarded by an advisory lock. Readers see the old or the new
   complete dataset, never a partial one.
+- **Partial loads are protected:** a load whose gold build covers only some
+  partitions will not replace a table last loaded from all ten partitions. It
+  stops before any work with a clear message. Use `--allow-partial` to override it
+  deliberately. A refused `load` is recorded as `failed` in `ops.load_runs`; a `run` refused at its start writes no audit row because no work was done.
 - **Auditability:** `ops.load_runs` records every load with its partitions and status.
 - **Stable contract:** `gold.vw_empresa_socios` exposes exactly four columns.
 - **Rerunnable:** every stage can be repeated; outputs are replaced atomically.

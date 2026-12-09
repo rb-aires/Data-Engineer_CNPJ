@@ -22,7 +22,7 @@ import pytest
 from cnpj_pipeline.config import Settings
 from cnpj_pipeline.download import ingest_bronze
 from cnpj_pipeline.gold import run_gold
-from cnpj_pipeline.load import ensure_schema, run_load, verify
+from cnpj_pipeline.load import DatabaseError, ensure_schema, run_load, verify
 from cnpj_pipeline.sample import generate_sample
 from cnpj_pipeline.silver import run_silver
 
@@ -85,3 +85,30 @@ def test_load_replaces_table_and_is_repeatable(settings: Settings) -> None:
             ("flag_socio_estrangeiro", "boolean"),
             ("doc_alvo", "boolean"),
         ]
+
+
+def test_partial_load_cannot_replace_complete_table(settings: Settings) -> None:
+    settings = replace(settings, pg_dsn=DATABASE_URL, run_id="integration-guard-1")
+    _prepare(settings)
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        ensure_schema(connection)
+        connection.execute(
+            """
+            INSERT INTO ops.load_runs
+                (run_id, pipeline_version, status, partitions, complete, finished_at)
+            VALUES ('integration-complete-marker', '0.1.0', 'success', '0,1,2,3,4,5,6,7,8,9',
+                    true, now())
+            ON CONFLICT (run_id) DO UPDATE SET complete = true, status = 'success',
+                finished_at = now()
+            """
+        )
+
+    with pytest.raises(DatabaseError, match="refusing to replace"):
+        run_load(replace(settings, run_id="integration-guard-2"))
+
+    refused = verify(settings)
+    assert refused["last_run"]["status"] == "failed"
+
+    allowed = run_load(replace(settings, run_id="integration-guard-3"), allow_partial=True)
+    assert allowed["complete"] is False
+    assert verify(replace(settings, run_id="integration-guard-3"))["table_is_complete"] is False
