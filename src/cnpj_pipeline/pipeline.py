@@ -1,4 +1,4 @@
-"""Pipeline orchestration: bronze -> silver -> gold -> serving database."""
+"""Pipeline orchestration: bronze -> silver (per partition) -> gold -> serving database."""
 
 from __future__ import annotations
 
@@ -42,7 +42,6 @@ def run_pipeline(settings: Settings) -> dict[str, Any]:
         )
         manifests = [ingest_bronze(settings, dataset, partition) for dataset in DATASETS]
         silver_report = run_silver(settings, partition)
-        gold_summary = run_gold(settings, partition)
         partitions.append(
             {
                 "partition": partition,
@@ -55,11 +54,10 @@ def run_pipeline(settings: Settings) -> dict[str, Any]:
                     for item in manifests
                 },
                 "silver": silver_report["datasets"],
-                "referential": silver_report["referential"],
-                "gold": gold_summary,
             }
         )
 
+    gold_summary = run_gold(settings)
     load_summary = run_load(settings)
 
     summary = {
@@ -71,12 +69,14 @@ def run_pipeline(settings: Settings) -> dict[str, Any]:
         "duration_seconds": round(time.monotonic() - started, 3),
         "source_mode": settings.source_mode,
         "partitions": list(settings.partitions),
+        "complete": gold_summary["complete"],
         "config": {
             "duckdb_memory_limit": settings.duckdb_memory_limit,
             "duckdb_threads": settings.duckdb_threads,
             "reject_ratio_limit": settings.reject_ratio_limit,
         },
         "partition_results": partitions,
+        "gold": gold_summary,
         "load": load_summary,
     }
     write_json_atomic(settings.run_logs_dir / "run_summary.json", summary)
@@ -85,6 +85,7 @@ def run_pipeline(settings: Settings) -> dict[str, Any]:
         extra={
             "stage": "pipeline",
             "rows_loaded": load_summary["rows_loaded"],
+            "complete": gold_summary["complete"],
             "duration_seconds": summary["duration_seconds"],
         },
     )

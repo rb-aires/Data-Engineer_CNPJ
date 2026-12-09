@@ -10,11 +10,10 @@ from urllib.parse import quote
 
 VERSION = "0.1.0"
 
-DATASETS: tuple[str, ...] = ("empresas", "socios", "estabelecimentos")
+DATASETS: tuple[str, ...] = ("empresas", "socios")
 DATASET_FILENAMES: dict[str, str] = {
     "empresas": "Empresas{p}.zip",
     "socios": "Socios{p}.zip",
-    "estabelecimentos": "Estabelecimentos{p}.zip",
 }
 
 DEFAULT_BASE_URL = "https://dadosabertos.rfb.gov.br/CNPJ"
@@ -305,20 +304,17 @@ class Settings:
     def quality_report_path(self, partition: int) -> Path:
         return self.silver_dir / "_quality" / f"partition={partition}" / "report.json"
 
-    def gold_partition_dir(self, partition: int) -> Path:
-        return self.gold_dir / f"partition={partition}"
+    @property
+    def gold_parquet_path(self) -> Path:
+        return self.gold_dir / "empresa_socios.parquet"
 
-    def gold_parquet_path(self, partition: int) -> Path:
-        return self.gold_partition_dir(partition) / "empresa_socios.parquet"
+    @property
+    def gold_csv_path(self) -> Path:
+        return self.gold_dir / "empresa_socios.csv"
 
-    def gold_orphans_path(self, partition: int) -> Path:
-        return self.gold_partition_dir(partition) / "empresa_socios_orphans.parquet"
-
-    def gold_csv_path(self, partition: int) -> Path:
-        return self.gold_partition_dir(partition) / "empresa_socios.csv"
-
-    def gold_summary_path(self, partition: int) -> Path:
-        return self.gold_partition_dir(partition) / "summary.json"
+    @property
+    def gold_summary_path(self) -> Path:
+        return self.gold_dir / "summary.json"
 
     def ensure_directories(self) -> None:
         for path in (

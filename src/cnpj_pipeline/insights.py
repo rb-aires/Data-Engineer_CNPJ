@@ -1,13 +1,13 @@
-"""Enterprise-level metrics and PNG charts built from the gold Parquet files.
+"""Company-level metrics and PNG charts built from the gold Parquet file.
 
-An enterprise is counted once per 8-digit CNPJ root (``cnpj_basico``), so a company
-with a matriz and several filiais contributes exactly once. Reading the gold data
-directly keeps this command independent of PostgreSQL.
+Each gold row is one company (8-digit CNPJ root), so the counts below are counts
+of companies. The gold file is read directly, so PostgreSQL is not required.
 """
 
 from __future__ import annotations
 
 import csv
+import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,27 +18,12 @@ from .duck import connect
 from .utils import sql_literal, write_json_atomic
 
 _METRICS_SQL = """
-WITH roots AS (
-  SELECT
-    substr(cnpj, 1, 8) AS cnpj_basico,
-    bool_or(flag_socio_estrangeiro) AS socio_estrangeiro,
-    bool_or(doc_alvo) AS doc_alvo,
-    CAST(count(*) AS BIGINT) AS estabelecimentos
-  FROM read_parquet({gold})
-  GROUP BY 1
-),
-enriched AS (
-  SELECT roots.*, emp.cod_porte
-  FROM roots
-  LEFT JOIN read_parquet({silver}) emp ON emp.cnpj = roots.cnpj_basico
-)
 SELECT
   count(*),
-  count(*) FILTER (WHERE socio_estrangeiro),
+  count(*) FILTER (WHERE flag_socio_estrangeiro),
   count(*) FILTER (WHERE doc_alvo),
-  count(*) FILTER (WHERE cod_porte = '03'),
-  coalesce(sum(estabelecimentos), 0)
-FROM enriched
+  count(*) FILTER (WHERE cod_porte = '03')
+FROM read_parquet({gold})
 """
 
 
@@ -51,63 +36,59 @@ def _percent(part: int, whole: int) -> float:
 
 
 def compute_metrics(settings: Settings) -> dict[str, Any]:
-    """Return company-level counts and percentages from the gold layer."""
+    """Return company counts and percentages from the gold layer."""
 
-    gold_files = sorted(settings.gold_dir.glob("partition=*/empresa_socios.parquet"))
-    silver_files = sorted(settings.silver_dir.glob("empresas/partition=*/empresas.parquet"))
-    if not gold_files:
-        raise InsightsError(
-            f"No gold data under {settings.gold_dir}; run the pipeline before 'insights'"
-        )
-    if not silver_files:
-        raise InsightsError(
-            f"No silver empresas data under {settings.silver_dir}; run the pipeline first"
-        )
-
-    gold_glob = settings.gold_dir / "partition=*" / "empresa_socios.parquet"
-    silver_glob = settings.silver_dir / "empresas" / "partition=*" / "empresas.parquet"
-    query = _METRICS_SQL.format(gold=sql_literal(gold_glob), silver=sql_literal(silver_glob))
+    gold_path = settings.gold_parquet_path
+    if not gold_path.is_file():
+        raise InsightsError(f"No gold data at {gold_path}; run the pipeline before 'insights'")
 
     connection = connect(settings)
     try:
-        enterprises, foreign, doc_alvo, epp, establishments = (
-            int(value) for value in connection.execute(query).fetchone()
+        companies, foreign, doc_alvo, epp = (
+            int(value)
+            for value in connection.execute(
+                _METRICS_SQL.format(gold=sql_literal(gold_path))
+            ).fetchone()
         )
     finally:
         connection.close()
 
+    run_info: dict[str, Any] = {}
+    if settings.gold_summary_path.is_file():
+        summary = json.loads(settings.gold_summary_path.read_text(encoding="utf-8"))
+        run_info = {"partitions": summary["partitions"], "complete": summary["complete"]}
+
     return {
-        "generated_at": datetime.now(UTC).isoformat(),
-        "unit": "enterprise = distinct 8-digit CNPJ root (cnpj_basico)",
-        "gold_partitions": [int(path.parent.name.split("=")[1]) for path in gold_files],
-        "enterprises": enterprises,
-        "establishments": establishments,
+        "generated_at": datetime.now(tz=UTC).isoformat(),
+        "unit": "company = 8-digit CNPJ root (cnpj_basico)",
+        **run_info,
+        "companies": companies,
         "with_foreign_partner": {
             "count": foreign,
-            "percent": _percent(foreign, enterprises),
+            "percent": _percent(foreign, companies),
         },
         "without_foreign_partner": {
-            "count": enterprises - foreign,
-            "percent": _percent(enterprises - foreign, enterprises),
+            "count": companies - foreign,
+            "percent": _percent(companies - foreign, companies),
         },
         "doc_alvo_true": {
             "count": doc_alvo,
-            "percent": _percent(doc_alvo, enterprises),
+            "percent": _percent(doc_alvo, companies),
             "definition": "cod_porte == '03' and qtde_socios > 1",
         },
         "doc_alvo_false": {
-            "count": enterprises - doc_alvo,
-            "percent": _percent(enterprises - doc_alvo, enterprises),
+            "count": companies - doc_alvo,
+            "percent": _percent(companies - doc_alvo, companies),
         },
-        "epp_enterprises": epp,
+        "epp_companies": epp,
         "doc_alvo_percent_of_epp": _percent(doc_alvo, epp),
     }
 
 
 def _write_csv(path: Path, metrics: dict[str, Any]) -> None:
-    total = metrics["enterprises"]
+    total = metrics["companies"]
     rows = [
-        ("enterprises", total, 100.0 if total else 0.0),
+        ("companies", total, 100.0 if total else 0.0),
         (
             "with_foreign_partner",
             metrics["with_foreign_partner"]["count"],
@@ -124,16 +105,12 @@ def _write_csv(path: Path, metrics: dict[str, Any]) -> None:
             metrics["doc_alvo_false"]["count"],
             metrics["doc_alvo_false"]["percent"],
         ),
-        (
-            "epp_enterprises",
-            metrics["epp_enterprises"],
-            _percent(metrics["epp_enterprises"], total),
-        ),
+        ("epp_companies", metrics["epp_companies"], _percent(metrics["epp_companies"], total)),
     ]
     temporary = path.with_suffix(path.suffix + ".part")
     with temporary.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["metric", "enterprises", "percent_of_enterprises"])
+        writer.writerow(["metric", "companies", "percent_of_companies"])
         writer.writerows(rows)
     os.replace(temporary, path)
 
@@ -166,7 +143,7 @@ def _bar_chart(
         labels=[f"{count:,}\n{_percent(count, total):.1f}%" for count in counts],
     )
     axis.set_title(title)
-    axis.set_ylabel("Enterprises (distinct CNPJ roots)")
+    axis.set_ylabel("Companies (8-digit CNPJ roots)")
     axis.set_ylim(0, max(max(counts) * 1.15, 1))
     figure.tight_layout()
     temporary = path.with_suffix(path.suffix + ".part")
@@ -188,15 +165,16 @@ def run_insights(settings: Settings, output_dir: str | Path | None = None) -> di
     _write_csv(csv_path, metrics)
 
     pyplot = _load_pyplot()
-    total = metrics["enterprises"]
+    total = metrics["companies"]
     foreign = metrics["with_foreign_partner"]["count"]
     doc_alvo = metrics["doc_alvo_true"]["count"]
     partners_path = target / "international_partners.png"
     doc_path = target / "doc_alvo.png"
+    title_note = "" if metrics.get("complete", True) else " - PARTIAL, not all partitions"
     _bar_chart(
         pyplot,
         partners_path,
-        f"Enterprises with international partners (n={total:,})",
+        f"Companies with international partners (n={total:,}){title_note}",
         ["With foreign partner", "Without foreign partner"],
         [foreign, total - foreign],
         total,
@@ -204,7 +182,7 @@ def run_insights(settings: Settings, output_dir: str | Path | None = None) -> di
     _bar_chart(
         pyplot,
         doc_path,
-        f"Enterprises with doc_alvo = true (n={total:,})",
+        f"Companies with doc_alvo = true (n={total:,}){title_note}",
         ["doc_alvo = true", "doc_alvo = false"],
         [doc_alvo, total - doc_alvo],
         total,
@@ -213,7 +191,8 @@ def run_insights(settings: Settings, output_dir: str | Path | None = None) -> di
     return {
         "output_dir": str(target),
         "files": [str(path) for path in (json_path, csv_path, partners_path, doc_path)],
-        "enterprises": total,
+        "companies": total,
+        "complete": metrics.get("complete"),
         "with_foreign_partner_percent": metrics["with_foreign_partner"]["percent"],
         "doc_alvo_percent": metrics["doc_alvo_true"]["percent"],
     }

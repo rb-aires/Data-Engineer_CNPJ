@@ -2,7 +2,7 @@
 
 The generated ZIPs mimic the layout, encoding and member naming of the official
 Receita Federal files closely enough to exercise every transformation,
-including rejected rows, a duplicate partner, an orphan establishment and
+including rejected rows, a duplicate partner, an orphan partner row and
 foreign partners.
 """
 
@@ -25,7 +25,6 @@ ZIP_DATE = (2023, 5, 13, 15, 18, 0)
 GOLD_MEMBER_NAMES = {
     "empresas": "K3241.K03200Y0.D30513.EMPRECSV",
     "socios": "K3241.K03200Y0.D30513.SOCIOCSV",
-    "estabelecimentos": "K3241.K03200Y0.D30513.ESTABELE",
 }
 
 
@@ -34,17 +33,11 @@ def _brl(value_cents: int) -> str:
     return f"{reais:,}".replace(",", ".") + f",{cents:02d}"
 
 
-def _establishment_tail() -> list[str]:
-    """The 27 establishment columns this pipeline does not need."""
-    return [""] * 27
-
-
 def build_sample() -> dict[str, Any]:
     """Build the in-memory sample rows plus the expected gold result."""
 
     empresas: list[list[str]] = []
     socios: list[list[str]] = []
-    estabelecimentos: list[list[str]] = []
 
     expected_gold: dict[str, dict[str, Any]] = {}
     foreign_roots: set[str] = set()
@@ -116,33 +109,33 @@ def build_sample() -> dict[str, Any]:
                 ]
             )
 
-        establishments_for_company = 1 + (index % 3)
-        for order in range(1, establishments_for_company + 1):
-            full_cnpj = f"{root}{order:04d}00"
-            estabelecimentos.append([root, f"{order:04d}", "00", *_establishment_tail()])
-            expected_gold[full_cnpj] = {
-                "cnpj_basico": root,
-                "qtde_socios": partner_count,
-                "flag_socio_estrangeiro": has_foreign,
-                "doc_alvo": porte == "03" and partner_count > 1,
-            }
+        expected_gold[root] = {
+            "qtde_socios": partner_count,
+            "flag_socio_estrangeiro": has_foreign,
+            "doc_alvo": porte == "03" and partner_count > 1,
+        }
 
     # Exact duplicate partner row: silver must remove it before aggregation.
     socios.append(list(socios[0]))
+    # Invalid partner type: rejected in silver.
     socios.append(["00000001", "9", "TIPO INVALIDO", "", "00", "", "", "", "", "00", "0"])
 
-    # Company without any establishment: it must not appear in gold.
-    empresas.append(["00000201", "SEM ESTABELECIMENTO LTDA", "2062", "49", "1000,00", "03", ""])
+    # Company without partners: it is a valid company and appears in gold with zero partners.
+    empresas.append(["00000201", "SEM SOCIOS LTDA", "2062", "49", "1000,00", "03", ""])
+    expected_gold["00000201"] = {
+        "qtde_socios": 0,
+        "flag_socio_estrangeiro": False,
+        "doc_alvo": False,
+    }
 
-    # Invalid company: rejected in silver, so it contributes nothing to gold.
+    # Invalid company (unknown porte): rejected in silver, so it never reaches gold.
     empresas.append(["99999998", "PORTE INVALIDO LTDA", "2062", "49", "100,00", "09", ""])
 
-    # Orphan establishment (no matching Empresas row).
-    orphan_cnpj = "99999999000100"
-    estabelecimentos.append(["99999999", "0001", "00", *_establishment_tail()])
-
-    # Invalid DV: rejected in silver.
-    estabelecimentos.append(["00000002", "0009", "XX", *_establishment_tail()])
+    # Partner row whose company root does not exist in Empresas: an orphan in gold.
+    orphan_root = "99999999"
+    socios.append(
+        [orphan_root, "2", "SOCIO ORFAO", "***123456**", "49", "20200101", "", "", "", "", ""]
+    )
 
     doc_alvo_true = sum(1 for item in expected_gold.values() if item["doc_alvo"])
     foreign_true = sum(1 for item in expected_gold.values() if item["flag_socio_estrangeiro"])
@@ -151,16 +144,16 @@ def build_sample() -> dict[str, Any]:
         "rows": {
             "empresas": empresas,
             "socios": socios,
-            "estabelecimentos": estabelecimentos,
         },
         "expected": {
             "gold": expected_gold,
             "gold_rows": len(expected_gold),
             "doc_alvo_true": doc_alvo_true,
             "flag_socio_estrangeiro_true": foreign_true,
-            "orphan_cnpjs": [orphan_cnpj],
+            "orphan_socios": 1,
+            "orphan_roots": [orphan_root],
             "foreign_roots": sorted(foreign_roots),
-            "rejected": {"empresas": 1, "socios": 1, "estabelecimentos": 1},
+            "rejected": {"empresas": 1, "socios": 1},
             "duplicate_socios_removed": 1,
         },
     }
@@ -213,7 +206,7 @@ def generate_sample(settings: Settings) -> dict[str, Any]:
             "gold_rows": expected["gold_rows"],
             "doc_alvo_true": expected["doc_alvo_true"],
             "flag_socio_estrangeiro_true": expected["flag_socio_estrangeiro_true"],
-            "orphan_cnpjs": expected["orphan_cnpjs"],
+            "orphan_socios": expected["orphan_socios"],
             "rejected": expected["rejected"],
             "duplicate_socios_removed": expected["duplicate_socios_removed"],
         },

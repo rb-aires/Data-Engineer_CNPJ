@@ -1,4 +1,4 @@
-"""Gold serving layer: idempotent, transactional loads into PostgreSQL."""
+"""Gold serving layer: transactional full replacement of the PostgreSQL table."""
 
 from __future__ import annotations
 
@@ -21,31 +21,25 @@ class DatabaseError(RuntimeError):
 
 _STAGING_DDL = """
 CREATE TEMP TABLE stage_gold (
-    cnpj                   VARCHAR(14) NOT NULL,
+    cnpj_basico            VARCHAR(8) NOT NULL,
+    cod_porte              VARCHAR(2) NOT NULL,
     qtde_socios            INTEGER NOT NULL,
     flag_socio_estrangeiro BOOLEAN NOT NULL,
-    doc_alvo               BOOLEAN NOT NULL,
-    source_partition       SMALLINT NOT NULL
+    doc_alvo               BOOLEAN NOT NULL
 ) ON COMMIT DROP
 """
 
 _COPY_SQL = """
-COPY stage_gold (cnpj, qtde_socios, flag_socio_estrangeiro, doc_alvo, source_partition)
+COPY stage_gold (cnpj_basico, cod_porte, qtde_socios, flag_socio_estrangeiro, doc_alvo)
 FROM STDIN WITH (FORMAT csv, HEADER true)
 """
 
-_UPSERT_SQL = """
+_INSERT_SQL = """
 INSERT INTO gold.empresa_socios (
-    cnpj, qtde_socios, flag_socio_estrangeiro, doc_alvo, source_partition
+    cnpj_basico, cod_porte, qtde_socios, flag_socio_estrangeiro, doc_alvo
 )
-SELECT cnpj, qtde_socios, flag_socio_estrangeiro, doc_alvo, source_partition
+SELECT cnpj_basico, cod_porte, qtde_socios, flag_socio_estrangeiro, doc_alvo
 FROM stage_gold
-ON CONFLICT (cnpj) DO UPDATE SET
-    qtde_socios = EXCLUDED.qtde_socios,
-    flag_socio_estrangeiro = EXCLUDED.flag_socio_estrangeiro,
-    doc_alvo = EXCLUDED.doc_alvo,
-    source_partition = EXCLUDED.source_partition,
-    updated_at = now()
 """
 
 
@@ -118,10 +112,10 @@ def _finish_run(settings: Settings, status: str, rows_loaded: int, error: str | 
         )
 
 
-def _load_partition(settings: Settings, partition: int) -> dict[str, Any]:
-    csv_path = settings.gold_csv_path(partition)
+def _replace_gold(settings: Settings) -> dict[str, int]:
+    csv_path = settings.gold_csv_path
     if not csv_path.is_file():
-        raise FileNotFoundError(f"Gold CSV not found: {csv_path}")
+        raise FileNotFoundError(f"Gold CSV not found: {csv_path}; run the gold stage first")
 
     with psycopg.connect(settings.pg_dsn) as connection, connection.transaction():
         # Serialize concurrent loaders; the lock is released at commit/rollback.
@@ -129,11 +123,6 @@ def _load_partition(settings: Settings, partition: int) -> dict[str, Any]:
             "SELECT pg_advisory_xact_lock(hashtext(%s))",
             ("cnpj_pipeline_gold_load",),
         )
-        deleted = connection.execute(
-            "DELETE FROM gold.empresa_socios WHERE source_partition = %s",
-            (partition,),
-        ).rowcount
-
         connection.execute(_STAGING_DDL)
         with (
             connection.cursor() as cursor,
@@ -143,54 +132,35 @@ def _load_partition(settings: Settings, partition: int) -> dict[str, Any]:
             while chunk := handle.read(CHUNK_SIZE):
                 copy.write(chunk)
 
-        loaded = connection.execute(_UPSERT_SQL).rowcount
-        connection.execute(
-            """
-                INSERT INTO ops.partition_loads (run_id, partition, rows_deleted, rows_loaded)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (run_id, partition) DO UPDATE SET
-                    rows_deleted = EXCLUDED.rows_deleted,
-                    rows_loaded = EXCLUDED.rows_loaded,
-                    loaded_at = now()
-                """,
-            (settings.run_id, partition, deleted, loaded),
-        )
+        deleted = connection.execute("SELECT count(*) FROM gold.empresa_socios").fetchone()[0]
+        connection.execute("TRUNCATE gold.empresa_socios")
+        loaded = connection.execute(_INSERT_SQL).rowcount
 
-    stats = {"partition": partition, "rows_deleted": deleted, "rows_loaded": loaded}
-    logger.info(
-        "partition loaded into PostgreSQL",
-        extra={"stage": "load", "partition": partition, **stats},
-    )
-    return stats
+    return {"rows_deleted": deleted, "rows_loaded": loaded}
 
 
 def run_load(settings: Settings) -> dict[str, Any]:
-    """Load every configured gold partition transactionally and idempotently."""
+    """Replace the serving table with the current gold dataset, atomically."""
 
     wait_for_database(settings.pg_dsn)
     with psycopg.connect(settings.pg_dsn, autocommit=True) as connection:
         ensure_schema(connection)
     _start_run(settings)
 
-    rows_loaded = 0
-    partitions: list[dict[str, Any]] = []
     try:
-        for partition in settings.partitions:
-            stats = _load_partition(settings, partition)
-            partitions.append(stats)
-            rows_loaded += int(stats["rows_loaded"])
+        stats = _replace_gold(settings)
     except Exception as exc:
         try:
-            _finish_run(settings, "failed", rows_loaded, str(exc)[:4000])
+            _finish_run(settings, "failed", 0, str(exc)[:4000])
         except psycopg.Error:
             logger.exception("could not record the failed load run", extra={"stage": "load"})
         raise
-    _finish_run(settings, "success", rows_loaded, None)
-    return {
-        "run_id": settings.run_id,
-        "rows_loaded": rows_loaded,
-        "partitions": partitions,
-    }
+    _finish_run(settings, "success", stats["rows_loaded"], None)
+    logger.info(
+        "gold table loaded into PostgreSQL",
+        extra={"stage": "load", **stats},
+    )
+    return {"run_id": settings.run_id, **stats}
 
 
 def verify(settings: Settings) -> dict[str, Any]:
@@ -209,24 +179,15 @@ def verify(settings: Settings) -> dict[str, Any]:
                     count(*) AS total_rows,
                     count(*) FILTER (WHERE doc_alvo) AS doc_alvo_true,
                     count(*) FILTER (WHERE flag_socio_estrangeiro) AS estrangeiro_true,
-                    count(DISTINCT source_partition) AS partitions,
                     max(updated_at) AS last_update
                 FROM gold.empresa_socios
                 """
             ).fetchone()
-            per_partition = connection.execute(
-                """
-                SELECT source_partition, count(*)
-                FROM gold.empresa_socios
-                GROUP BY source_partition
-                ORDER BY source_partition
-                """
-            ).fetchall()
             sample = connection.execute(
                 """
-                SELECT cnpj, qtde_socios, flag_socio_estrangeiro, doc_alvo
+                SELECT cnpj_basico, qtde_socios, flag_socio_estrangeiro, doc_alvo
                 FROM gold.vw_empresa_socios
-                ORDER BY cnpj
+                ORDER BY cnpj_basico
                 LIMIT 5
                 """
             ).fetchall()
@@ -247,12 +208,10 @@ def verify(settings: Settings) -> dict[str, Any]:
         "total_rows": row[0],
         "doc_alvo_true": row[1],
         "flag_socio_estrangeiro_true": row[2],
-        "partitions": row[3],
-        "last_update": row[4].isoformat() if row[4] else None,
-        "rows_per_partition": {str(partition): count for partition, count in per_partition},
+        "last_update": row[3].isoformat() if row[3] else None,
         "sample": [
             {
-                "cnpj": item[0],
+                "cnpj_basico": item[0],
                 "qtde_socios": item[1],
                 "flag_socio_estrangeiro": item[2],
                 "doc_alvo": item[3],

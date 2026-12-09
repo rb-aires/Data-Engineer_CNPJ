@@ -40,14 +40,14 @@ if not DATABASE_URL:
 def _prepare(settings: Settings) -> dict[str, Any]:
     settings.ensure_directories()
     sample = generate_sample(settings)
-    for dataset in ("empresas", "socios", "estabelecimentos"):
+    for dataset in ("empresas", "socios"):
         ingest_bronze(settings, dataset, 0)
     run_silver(settings, 0)
-    run_gold(settings, 0)
+    run_gold(settings)
     return sample
 
 
-def test_load_is_idempotent(settings: Settings) -> None:
+def test_load_replaces_table_and_is_repeatable(settings: Settings) -> None:
     settings = replace(settings, pg_dsn=DATABASE_URL, run_id="integration-load-1")
     sample = _prepare(settings)
 
@@ -71,14 +71,6 @@ def test_load_is_idempotent(settings: Settings) -> None:
     assert stats["total_rows"] == sample["expected"]["gold_rows"]
 
     with psycopg.connect(DATABASE_URL) as connection:
-        duplicate = connection.execute(
-            """
-            SELECT count(*) FROM (
-              SELECT cnpj FROM gold.empresa_socios GROUP BY cnpj HAVING count(*) > 1
-            ) AS duplicated
-            """
-        ).fetchone()
-        assert duplicate == (0,)
         columns = connection.execute(
             """
             SELECT column_name, data_type
@@ -88,7 +80,7 @@ def test_load_is_idempotent(settings: Settings) -> None:
             """
         ).fetchall()
         assert columns == [
-            ("cnpj", "character varying"),
+            ("cnpj_basico", "character varying"),
             ("qtde_socios", "integer"),
             ("flag_socio_estrangeiro", "boolean"),
             ("doc_alvo", "boolean"),

@@ -69,10 +69,10 @@ def prepared(
     settings.ensure_directories()
     generate_sample(settings)
     sample = build_sample()
-    for dataset in ("empresas", "socios", "estabelecimentos"):
+    for dataset in ("empresas", "socios"):
         ingest_bronze(settings, dataset, 0)
     run_silver(settings, 0)
-    summary = run_gold(settings, 0)
+    summary = run_gold(settings)
     return settings, sample, summary
 
 

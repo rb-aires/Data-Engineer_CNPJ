@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -45,50 +46,70 @@ SOCIOS_COLUMNS: tuple[str, ...] = (
     "faixa_etaria",
 )
 
-ESTABELECIMENTOS_COLUMNS: tuple[str, ...] = (
-    "cnpj_basico_raw",
-    "cnpj_ordem_raw",
-    "cnpj_dv_raw",
-    "identificador_matriz_filial",
-    "nome_fantasia",
-    "situacao_cadastral",
-    "data_situacao_cadastral",
-    "motivo_situacao_cadastral",
-    "nome_cidade_exterior",
-    "pais",
-    "data_inicio_atividade",
-    "cnae_fiscal_principal",
-    "cnae_fiscal_secundaria",
-    "tipo_logradouro",
-    "logradouro",
-    "numero",
-    "complemento",
-    "bairro",
-    "cep",
-    "uf",
-    "municipio",
-    "ddd_1",
-    "telefone_1",
-    "ddd_2",
-    "telefone_2",
-    "ddd_fax",
-    "fax",
-    "correio_eletronico",
-    "situacao_especial",
-    "data_situacao_especial",
-)
+
+RAW_ENCODING = "latin-1"
+_TRANSCODE_CHUNK_BYTES = 64 * 1024 * 1024
+_C1_BYTES = tuple(bytes([value]) for value in range(0x80, 0xA0))
 
 
-def _read_csv(path: Path | str, columns: tuple[str, ...]) -> str:
+def _read_csv(path: Path | str, columns: tuple[str, ...], encoding: str = "utf-8") -> str:
     """Build a typed-position read_csv call for a headerless RFB file."""
 
     column_map = "{" + ", ".join(f"'{name}': 'VARCHAR'" for name in columns) + "}"
     return (
         f"read_csv({sql_literal(path)}, "
         "delim=';', header=false, quote='\"', escape='\"', "
-        "encoding='latin-1', all_varchar=true, auto_detect=false, "
+        f"encoding={sql_literal(encoding)}, all_varchar=true, auto_detect=false, "
         f"null_padding=true, columns={column_map})"
     )
+
+
+def transcode_to_utf8(source: Path, target: Path) -> dict[str, int]:
+    """Stream a Latin-1 RFB file into UTF-8 and report what had to change.
+
+    Latin-1 maps every byte to a character, so the decoding cannot fail. The
+    official files contain a few NUL bytes, which are not valid in CSV text and
+    are removed, and a few bytes in the C1 control range (0x80-0x9F), which are
+    kept as control characters. Both counts are returned so they reach the
+    quality report instead of disappearing silently.
+    """
+
+    stats = {"nul_bytes_removed": 0, "c1_control_bytes": 0}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".part")
+    with source.open("rb") as reader, temporary.open("wb") as writer:
+        while chunk := reader.read(_TRANSCODE_CHUNK_BYTES):
+            stats["nul_bytes_removed"] += chunk.count(b"\x00")
+            chunk = chunk.replace(b"\x00", b"")
+            stats["c1_control_bytes"] += sum(chunk.count(byte) for byte in _C1_BYTES)
+            writer.write(chunk.decode(RAW_ENCODING).encode("utf-8"))
+    os.replace(temporary, target)
+    return stats
+
+
+def _load_raw_table(
+    connection: duckdb.DuckDBPyConnection,
+    settings: Settings,
+    dataset: str,
+    partition: int,
+    columns: tuple[str, ...],
+    table: str,
+) -> dict[str, int]:
+    """Create a raw temp table from a bronze CSV via a temporary UTF-8 copy."""
+
+    csv_path = settings.bronze_csv_path(dataset, partition)
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"Bronze CSV not found: {csv_path}")
+
+    utf8_path = settings.duckdb_temp_dir / f"{dataset}-p{partition}.utf8.csv"
+    try:
+        stats = transcode_to_utf8(csv_path, utf8_path)
+        connection.execute(
+            f"CREATE OR REPLACE TEMP TABLE {table} AS SELECT * FROM {_read_csv(utf8_path, columns)}"
+        )
+    finally:
+        utf8_path.unlink(missing_ok=True)
+    return stats
 
 
 def _capital_social_sql(raw_column: str) -> str:
@@ -105,12 +126,8 @@ def _capital_social_sql(raw_column: str) -> str:
 def _silver_empresas(
     connection: duckdb.DuckDBPyConnection, settings: Settings, partition: int
 ) -> dict[str, Any]:
-    csv_path = settings.bronze_csv_path("empresas", partition)
-    if not csv_path.is_file():
-        raise FileNotFoundError(f"Bronze CSV not found: {csv_path}")
-
-    connection.execute(
-        f"CREATE OR REPLACE TEMP TABLE raw_empresas AS SELECT * FROM {_read_csv(csv_path, EMPRESAS_COLUMNS)}"
+    raw_stats = _load_raw_table(
+        connection, settings, "empresas", partition, EMPRESAS_COLUMNS, "raw_empresas"
     )
     rows_in = count(connection, "SELECT count(*) FROM raw_empresas")
 
@@ -189,6 +206,7 @@ def _silver_empresas(
     )
 
     return {
+        "raw_transcoding": raw_stats,
         "rows_in": rows_in,
         "rows_valid": rows_valid,
         "rows_rejected": rows_rejected,
@@ -200,12 +218,8 @@ def _silver_empresas(
 def _silver_socios(
     connection: duckdb.DuckDBPyConnection, settings: Settings, partition: int
 ) -> dict[str, Any]:
-    csv_path = settings.bronze_csv_path("socios", partition)
-    if not csv_path.is_file():
-        raise FileNotFoundError(f"Bronze CSV not found: {csv_path}")
-
-    connection.execute(
-        f"CREATE OR REPLACE TEMP TABLE raw_socios AS SELECT * FROM {_read_csv(csv_path, SOCIOS_COLUMNS)}"
+    raw_stats = _load_raw_table(
+        connection, settings, "socios", partition, SOCIOS_COLUMNS, "raw_socios"
     )
     rows_in = count(connection, "SELECT count(*) FROM raw_socios")
 
@@ -305,6 +319,7 @@ def _silver_socios(
     )
 
     return {
+        "raw_transcoding": raw_stats,
         "rows_in": rows_in,
         "rows_valid": rows_valid,
         "rows_rejected": rows_rejected,
@@ -315,137 +330,6 @@ def _silver_socios(
             "foreign_partner_with_document": foreign_docs_present,
             "masked_documents": masked_docs,
         },
-    }
-
-
-def _silver_estabelecimentos(
-    connection: duckdb.DuckDBPyConnection, settings: Settings, partition: int
-) -> dict[str, Any]:
-    csv_path = settings.bronze_csv_path("estabelecimentos", partition)
-    if not csv_path.is_file():
-        raise FileNotFoundError(f"Bronze CSV not found: {csv_path}")
-
-    connection.execute(
-        f"CREATE OR REPLACE TEMP TABLE raw_estabelecimentos AS SELECT * FROM {_read_csv(csv_path, ESTABELECIMENTOS_COLUMNS)}"
-    )
-    rows_in = count(connection, "SELECT count(*) FROM raw_estabelecimentos")
-
-    connection.execute(
-        """
-        CREATE OR REPLACE TEMP TABLE typed_estabelecimentos AS
-        WITH base AS (
-          SELECT
-            coalesce(trim(cnpj_basico_raw), '') AS cnpj_basico_raw,
-            coalesce(trim(cnpj_ordem_raw), '') AS cnpj_ordem_raw,
-            coalesce(trim(cnpj_dv_raw), '') AS cnpj_dv_raw
-          FROM raw_estabelecimentos
-        ),
-        typed AS (
-          SELECT
-            *,
-            upper(lpad(cnpj_basico_raw, 8, '0')) AS cnpj_basico,
-            upper(lpad(cnpj_ordem_raw, 4, '0')) AS cnpj_ordem,
-            lpad(cnpj_dv_raw, 2, '0') AS cnpj_dv
-          FROM base
-        ),
-        composed AS (
-          SELECT
-            *,
-            cnpj_basico || cnpj_ordem || cnpj_dv AS cnpj
-          FROM typed
-        )
-        SELECT
-          *,
-          coalesce(concat_ws(';',
-            CASE WHEN cnpj_basico_raw = ''
-                      OR NOT regexp_matches(upper(cnpj_basico_raw), '^[A-Z0-9]{1,8}$')
-                 THEN 'invalid_cnpj_basico' END,
-            CASE WHEN cnpj_ordem_raw = ''
-                      OR NOT regexp_matches(upper(cnpj_ordem_raw), '^[A-Z0-9]{1,4}$')
-                 THEN 'invalid_cnpj_ordem' END,
-            CASE WHEN cnpj_dv_raw = '' OR NOT regexp_matches(cnpj_dv_raw, '^[0-9]{1,2}$')
-                 THEN 'invalid_cnpj_dv' END,
-            CASE WHEN NOT regexp_matches(
-                      upper(cnpj_basico) || upper(cnpj_ordem) || cnpj_dv,
-                      '^[A-Z0-9]{12}[0-9]{2}$'
-                 ) THEN 'invalid_full_cnpj' END
-          ), '') AS _reasons
-        FROM composed
-        """
-    )
-
-    duplicates = count(
-        connection,
-        """
-        SELECT count(*) FROM (
-          SELECT cnpj FROM typed_estabelecimentos
-          WHERE _reasons = ''
-          GROUP BY cnpj HAVING count(*) > 1
-        )
-        """,
-    )
-    if duplicates:
-        raise QualityError(
-            f"estabelecimentos partition {partition}: {duplicates} duplicated full CNPJs"
-        )
-
-    rows_valid = count(
-        connection, "SELECT count(*) FROM typed_estabelecimentos WHERE _reasons = ''"
-    )
-    rows_rejected = count(
-        connection, "SELECT count(*) FROM typed_estabelecimentos WHERE _reasons <> ''"
-    )
-
-    copy_parquet(
-        connection,
-        """
-        SELECT cnpj, cnpj_basico
-        FROM typed_estabelecimentos
-        WHERE _reasons = ''
-        """,
-        settings.silver_parquet_path("estabelecimentos", partition),
-    )
-    copy_parquet(
-        connection,
-        "SELECT * FROM typed_estabelecimentos WHERE _reasons <> ''",
-        settings.silver_rejected_path("estabelecimentos", partition),
-    )
-
-    return {
-        "rows_in": rows_in,
-        "rows_valid": rows_valid,
-        "rows_rejected": rows_rejected,
-        "duplicates": duplicates,
-        "warnings": {},
-    }
-
-
-def _referential_checks(
-    connection: duckdb.DuckDBPyConnection, settings: Settings, partition: int
-) -> dict[str, int]:
-    empresas_path = settings.silver_parquet_path("empresas", partition)
-    socios_path = settings.silver_parquet_path("socios", partition)
-    establishments_path = settings.silver_parquet_path("estabelecimentos", partition)
-
-    socios_orphans = count(
-        connection,
-        f"""
-        SELECT count(*) FROM read_parquet({sql_literal(socios_path)}) s
-        LEFT JOIN read_parquet({sql_literal(empresas_path)}) e ON e.cnpj = s.cnpj
-        WHERE e.cnpj IS NULL
-        """,
-    )
-    establishment_orphans = count(
-        connection,
-        f"""
-        SELECT count(*) FROM read_parquet({sql_literal(establishments_path)}) est
-        LEFT JOIN read_parquet({sql_literal(empresas_path)}) e ON e.cnpj = est.cnpj_basico
-        WHERE e.cnpj IS NULL
-        """,
-    )
-    return {
-        "socios_without_empresa": socios_orphans,
-        "estabelecimentos_without_empresa": establishment_orphans,
     }
 
 
@@ -462,7 +346,6 @@ def run_silver(settings: Settings, partition: int) -> dict[str, Any]:
             "datasets": {},
             "thresholds": {
                 "reject_ratio_limit": settings.reject_ratio_limit,
-                "orphan_ratio_limit": settings.reject_ratio_limit,
             },
         }
 
@@ -475,8 +358,6 @@ def run_silver(settings: Settings, partition: int) -> dict[str, Any]:
                 result = _silver_empresas(connection, settings, partition)
             elif dataset == "socios":
                 result = _silver_socios(connection, settings, partition)
-            elif dataset == "estabelecimentos":
-                result = _silver_estabelecimentos(connection, settings, partition)
             else:
                 raise ValueError(f"Unknown dataset: {dataset}")
 
@@ -502,7 +383,6 @@ def run_silver(settings: Settings, partition: int) -> dict[str, Any]:
                     f"exceeds limit {settings.reject_ratio_limit:.4f}"
                 )
 
-        report["referential"] = _referential_checks(connection, settings, partition)
         write_json_atomic(settings.quality_report_path(partition), report)
         return report
     finally:

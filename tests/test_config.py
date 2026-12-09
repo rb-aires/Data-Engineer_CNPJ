@@ -48,7 +48,7 @@ def test_settings_paths_and_defaults(clean_env: pytest.MonkeyPatch, tmp_path: Pa
     assert settings.partitions == (2, 3)
     assert settings.duckdb_temp_dir == tmp_path / "data" / "_duckdb_tmp"
     assert settings.bronze_zip_path("empresas", 2).name == "Empresas2.zip"
-    assert settings.gold_parquet_path(3).name == "empresa_socios.parquet"
+    assert settings.gold_parquet_path.name == "empresa_socios.parquet"
     assert settings.source_dir == tmp_path / "incoming"
 
 

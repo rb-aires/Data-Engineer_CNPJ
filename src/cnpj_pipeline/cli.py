@@ -8,6 +8,7 @@ import re
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, replace
+from typing import Any
 
 from .config import VALID_SOURCE_MODES, ConfigError, Settings
 from .download import SourceError
@@ -20,53 +21,72 @@ from .sample import generate_sample
 from .silver import QualityError, run_silver
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="cnpj-pipeline",
-        description="Brazilian CNPJ open data: bronze/silver/gold pipeline.",
+def _add_common_options(parser: argparse.ArgumentParser, *, subcommand: bool) -> None:
+    """Add the global options to a parser.
+
+    The same options are accepted before and after the subcommand, so both
+    ``--all run`` and ``run --all`` work. Subcommand copies use SUPPRESS so they
+    never overwrite a value given before the subcommand.
+    """
+
+    def default(value: Any) -> Any:
+        return argparse.SUPPRESS if subcommand else value
+
+    parser.add_argument(
+        "--env-file", default=default(".env"), help="dotenv file to load (default: .env)"
     )
-    parser.add_argument("--env-file", default=".env", help="dotenv file to load (default: .env)")
     parser.add_argument(
         "--partitions",
-        default=None,
+        default=default(None),
         help="Override PARTITIONS: e.g. 0, 0,1,2 or all",
     )
     parser.add_argument(
         "--all",
         action="store_true",
+        default=default(False),
         help="Process all ten partitions (equivalent to --partitions all)",
     )
     parser.add_argument(
         "--source-mode",
         choices=sorted(VALID_SOURCE_MODES),
-        default=None,
+        default=default(None),
         help="Override SOURCE_MODE",
     )
     parser.add_argument(
         "--log-format",
         choices=("json", "text"),
-        default=None,
+        default=default(None),
         help="Override LOG_FORMAT",
     )
-    parser.add_argument("--run-id", default=None, help="Override the generated run id")
+    parser.add_argument("--run-id", default=default(None), help="Override the generated run id")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="cnpj-pipeline",
+        description="Brazilian CNPJ open data: bronze/silver/gold pipeline.",
+    )
+    _add_common_options(parser, subcommand=False)
 
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run", help="Run bronze, silver, gold and the database load")
     commands.add_parser("bronze", help="Download and extract raw files only")
     commands.add_parser("silver", help="Build typed/validated Parquet datasets")
-    commands.add_parser("gold", help="Build the establishment-grain gold dataset")
-    commands.add_parser("load", help="Load gold into PostgreSQL idempotently")
+    commands.add_parser("gold", help="Build the company-level gold dataset")
+    commands.add_parser("load", help="Load gold into PostgreSQL")
     commands.add_parser("sample", help="Write a synthetic local dataset for a smoke test")
     commands.add_parser("verify", help="Print serving-database statistics")
     commands.add_parser("config", help="Print the resolved configuration (secrets redacted)")
     insights = commands.add_parser(
-        "insights", help="Write enterprise metrics and PNG charts from the gold data"
+        "insights", help="Write company metrics and PNG charts from the gold data"
     )
     insights.add_argument(
         "--output",
         default=None,
         help="Directory for the reports (default: DATA_DIR/reports)",
     )
+    for subparser in commands.choices.values():
+        _add_common_options(subparser, subcommand=True)
     return parser
 
 
@@ -133,9 +153,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "gold":
-            _print(
-                {"partitions": [run_gold(settings, partition) for partition in settings.partitions]}
-            )
+            _print(run_gold(settings))
             return 0
 
         if args.command == "load":
